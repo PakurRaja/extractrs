@@ -167,7 +167,7 @@ extractrs https://example.com --metadata-only --pretty
 extractrs --batch urls.txt --format jsonl
 
 # Extract a report for each inclusive Bikram Sambat date (up to 367 days)
-extractrs 'https://supremecourt.gov.np/web/index.php/faisalaUploadReport?upload_date=2083%2F08%2F22&submit=Search' \
+extractrs 'https://example.com/web/index.php/faisalaUploadReport?upload_date=2083%2F08%2F22&submit=Search' \
   --from-date 2083/08/22 --to-date 2083/08/30 --format json --pretty
 
 # Create overlapping RAG chunks (character counts, not tokens)
@@ -200,12 +200,12 @@ use `--chunk-size` (and optionally `--overlap`), for example:
 
 ### Output formats
 
-| Format     | Use                                                                                      |
-| ---------- | ---------------------------------------------------------------------------------------- |
-| `markdown` | Readable content that preserves useful headings, links, lists, and code. Default.        |
-| `text`     | Plain text with paragraph breaks.                                                        |
+| Format     | Use                                                                                                    |
+| ---------- | ------------------------------------------------------------------------------------------------------ |
+| `markdown` | Readable content that preserves useful headings, links, lists, and code. Default.                      |
+| `text`     | Plain text with paragraph breaks.                                                                      |
 | `json`     | A page object (or array for multiple URLs); `content` includes heading, text, link, and table objects. |
-| `jsonl`    | One compact structured page object per line, useful for streaming and batch pipelines.   |
+| `jsonl`    | One compact structured page object per line, useful for streaming and batch pipelines.                 |
 
 In regular JSON and JSONL output (without `--schema` or `--chunk-size`), a heading is
 represented as
