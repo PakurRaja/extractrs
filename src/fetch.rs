@@ -1,10 +1,14 @@
 use std::time::Duration;
 
-use reqwest::{Client, Url, header::CONTENT_TYPE};
+use reqwest::{
+    Client, Url,
+    header::{CONTENT_DISPOSITION, CONTENT_TYPE},
+};
 
 use crate::error::ExtractError;
 
 const MAX_RESPONSE_BYTES: usize = 10 * 1024 * 1024;
+const MAX_DOCUMENT_BYTES: usize = 100 * 1024 * 1024;
 
 #[derive(Clone)]
 pub struct Fetcher {
@@ -20,12 +24,13 @@ impl Fetcher {
         Ok(Self { client })
     }
 
-    pub async fn fetch(&self, input: &str) -> Result<String, ExtractError> {
+    pub async fn fetch_bytes(&self, input: &str) -> Result<FetchedResponse, ExtractError> {
         let url = Url::parse(input).map_err(|_| ExtractError::InvalidUrl(input.to_owned()))?;
         if !matches!(url.scheme(), "http" | "https") || url.host_str().is_none() {
             return Err(ExtractError::InvalidUrl(input.to_owned()));
         }
 
+        let path = url.path().to_ascii_lowercase();
         let mut response = self.client.get(url).send().await?;
         let status = response.status();
         if !status.is_success() {
@@ -37,35 +42,74 @@ impl Fetcher {
                     .to_owned(),
             });
         }
-        if response
-            .content_length()
-            .is_some_and(|length| length > MAX_RESPONSE_BYTES as u64)
-        {
-            return Err(ExtractError::ResponseTooLarge {
-                limit: MAX_RESPONSE_BYTES,
-            });
-        }
-
         let content_type = response
             .headers()
             .get(CONTENT_TYPE)
             .and_then(|value| value.to_str().ok())
             .map(str::to_owned);
+        let content_disposition = response
+            .headers()
+            .get(CONTENT_DISPOSITION)
+            .and_then(|value| value.to_str().ok());
+        let response_limit = response_limit(&path, content_type.as_deref(), content_disposition);
+        if response
+            .content_length()
+            .is_some_and(|length| length > response_limit as u64)
+        {
+            return Err(ExtractError::ResponseTooLarge {
+                limit: response_limit,
+            });
+        }
+
         let mut body = Vec::new();
         while let Some(chunk) = response.chunk().await? {
-            if body.len().saturating_add(chunk.len()) > MAX_RESPONSE_BYTES {
+            if body.len().saturating_add(chunk.len()) > response_limit {
                 return Err(ExtractError::ResponseTooLarge {
-                    limit: MAX_RESPONSE_BYTES,
+                    limit: response_limit,
                 });
             }
             body.extend_from_slice(&chunk);
         }
 
-        Ok(decode_html(&body, content_type.as_deref()))
+        Ok(FetchedResponse {
+            bytes: body,
+            content_type,
+        })
     }
 }
 
-fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
+fn response_limit(path: &str, content_type: Option<&str>, disposition: Option<&str>) -> usize {
+    let mime = content_type
+        .unwrap_or_default()
+        .split(';')
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .to_ascii_lowercase();
+    let filename = disposition.unwrap_or_default().to_ascii_lowercase();
+    let is_document = mime == "application/pdf"
+        || mime.starts_with("image/")
+        || mime == "application/msword"
+        || mime == "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+        || [
+            ".pdf", ".doc", ".docx", ".png", ".jpg", ".jpeg", ".tif", ".tiff", ".webp", ".bmp",
+        ]
+        .iter()
+        .any(|extension| path.ends_with(extension) || filename.contains(extension));
+    if is_document {
+        MAX_DOCUMENT_BYTES
+    } else {
+        MAX_RESPONSE_BYTES
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FetchedResponse {
+    pub bytes: Vec<u8>,
+    pub content_type: Option<String>,
+}
+
+pub fn decode_html(bytes: &[u8], content_type: Option<&str>) -> String {
     if let Some(label) = content_type.and_then(charset_from_content_type) {
         if let Some(encoding) = encoding_rs::Encoding::for_label(label.as_bytes()) {
             return encoding.decode_with_bom_removal(bytes).0.into_owned();
@@ -122,6 +166,26 @@ mod tests {
         assert_eq!(
             decode_html(&bytes, Some("text/html; charset=windows-1252")),
             "café"
+        );
+    }
+
+    #[test]
+    fn allows_larger_responses_for_document_urls_and_mime_types() {
+        assert_eq!(
+            response_limit("/lic/viewpdf.php", Some("application/pdf"), None),
+            MAX_DOCUMENT_BYTES
+        );
+        assert_eq!(
+            response_limit(
+                "/download",
+                Some("application/octet-stream"),
+                Some("attachment; filename=\"case.docx\"")
+            ),
+            MAX_DOCUMENT_BYTES
+        );
+        assert_eq!(
+            response_limit("/article", Some("text/html"), None),
+            MAX_RESPONSE_BYTES
         );
     }
 }

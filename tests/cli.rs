@@ -20,6 +20,8 @@ fn displays_help_without_network_access() {
         .stdout(predicate::str::contains("--metadata-only"))
         .stdout(predicate::str::contains("--chunk-size"))
         .stdout(predicate::str::contains("--schema"))
+        .stdout(predicate::str::contains("--ocr"))
+        .stdout(predicate::str::contains("--extract-linked-documents"))
         .stdout(predicate::str::contains("--from-date"))
         .stdout(predicate::str::contains("--to-date"));
 }

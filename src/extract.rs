@@ -73,6 +73,42 @@ pub struct ExtractOptions<'a> {
     pub selector: Option<&'a str>,
 }
 
+pub fn linked_document_urls(html: &str, base_url: &str) -> Vec<String> {
+    let document = Html::parse_document(html);
+    let Ok(selector) = Selector::parse("a[href]") else {
+        return Vec::new();
+    };
+    let mut urls = Vec::new();
+    for anchor in document.select(&selector) {
+        let Some(href) = anchor
+            .value()
+            .attr("href")
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+        else {
+            continue;
+        };
+        let Some(resolved) = resolve_url(base_url, href) else {
+            continue;
+        };
+        let lower = resolved.to_ascii_lowercase();
+        if lower.split('?').next().is_some_and(|path| {
+            path.ends_with(".pdf")
+                || path.ends_with(".doc")
+                || path.ends_with(".docx")
+                || path.ends_with(".png")
+                || path.ends_with(".jpg")
+                || path.ends_with(".jpeg")
+                || path.ends_with(".tif")
+                || path.ends_with(".tiff")
+        }) && !urls.contains(&resolved)
+        {
+            urls.push(resolved);
+        }
+    }
+    urls
+}
+
 pub fn extract(
     url: &str,
     html: &str,

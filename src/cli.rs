@@ -23,6 +23,18 @@ pub struct Cli {
     #[arg(value_name = "URL")]
     pub urls: Vec<String>,
 
+    /// Enable OCR for images and scanned PDF pages
+    #[arg(long, visible_alias = "ocr")]
+    pub ocr: bool,
+
+    /// Download and extract PDF/Word documents linked from webpages
+    #[arg(long, visible_alias = "extract-documents", action = clap::ArgAction::SetTrue, overrides_with = "no_linked_documents")]
+    pub extract_linked_documents: bool,
+
+    /// Do not extract PDF/Word documents linked from webpages
+    #[arg(long, aliases = ["skip-linked-documents", "no-extract-documents"])]
+    pub no_linked_documents: bool,
+
     /// Output format
     #[arg(long, value_enum, default_value = "markdown")]
     pub format: Format,

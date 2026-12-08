@@ -1,5 +1,6 @@
 mod cli;
 mod convert;
+mod document;
 mod error;
 mod extract;
 mod fetch;
@@ -117,15 +118,51 @@ async fn run() -> Result<()> {
         jobs.spawn(async move {
             let _permit = concurrency.acquire_owned().await?;
             info!(url = %url, "fetching webpage");
-            let html = fetcher
-                .fetch(&url)
+            let response = fetcher
+                .fetch_bytes(&url)
                 .await
                 .with_context(|| format!("failed to fetch {url}"))?;
-            let options = ExtractOptions {
-                selector: selector.as_deref(),
+            let document_kind = document::kind(&url, response.content_type.as_deref());
+            let page = if let Some(kind) = document_kind {
+                let text = extract_document(kind, &response.bytes, cli.ocr, &url)
+                    .with_context(|| format!("could not extract document from {url}"))?;
+                document_page(&url, text)
+            } else {
+                let html = fetch::decode_html(&response.bytes, response.content_type.as_deref());
+                let options = ExtractOptions {
+                    selector: selector.as_deref(),
+                };
+                let mut page = extract::extract(&url, &html, &options)
+                    .with_context(|| format!("could not extract content from {url}"))?;
+                let extract_links = !cli.no_linked_documents;
+                if extract_links {
+                    for document_url in extract::linked_document_urls(&html, &url) {
+                        let Ok(linked) = fetcher.fetch_bytes(&document_url).await else {
+                            continue;
+                        };
+                        let Some(kind) =
+                            document::kind(&document_url, linked.content_type.as_deref())
+                        else {
+                            continue;
+                        };
+                        if let Ok(text) =
+                            extract_document(kind, &linked.bytes, cli.ocr, &document_url)
+                        {
+                            page.content.push_str("\n\n");
+                            page.content.push_str(&text);
+                            page.text.push_str("\n\n");
+                            page.text.push_str(&text);
+                            page.structured_content.push(extract::ContentItem::Heading {
+                                title: document_title(&document_url),
+                                level: 2,
+                            });
+                            page.structured_content
+                                .push(extract::ContentItem::Text { text });
+                        }
+                    }
+                }
+                page
             };
-            let page = extract::extract(&url, &html, &options)
-                .with_context(|| format!("could not extract content from {url}"))?;
             Ok::<_, anyhow::Error>((index, page))
         });
     }
@@ -245,6 +282,74 @@ async fn read_urls(path: &PathBuf) -> Result<Vec<String>> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_owned)
         .collect())
+}
+
+fn extract_document(
+    kind: document::DocumentKind,
+    bytes: &[u8],
+    ocr: bool,
+    url: &str,
+) -> Result<String> {
+    match kind {
+        document::DocumentKind::Pdf => document::extract_pdf(bytes, ocr),
+        document::DocumentKind::Docx => document::extract_docx(bytes),
+        document::DocumentKind::Doc => document::extract_doc(bytes),
+        document::DocumentKind::Image => {
+            if !ocr {
+                return Ok(String::new());
+            }
+            let extension = url
+                .split('?')
+                .next()
+                .and_then(|path| path.rsplit('.').next())
+                .unwrap_or("png")
+                .to_ascii_lowercase();
+            document::extract_image(bytes, &extension)
+        }
+    }
+}
+
+fn document_page(url: &str, text: String) -> extract::ExtractedPage {
+    let title = document_title(url);
+    let markdown = text.lines().collect::<Vec<_>>().join("\n\n");
+    extract::ExtractedPage {
+        title: title.clone(),
+        content: markdown.clone(),
+        structured_content: vec![
+            extract::ContentItem::Heading {
+                title: title.clone(),
+                level: 1,
+            },
+            extract::ContentItem::Text { text: text.clone() },
+        ],
+        url: url.to_owned(),
+        metadata: extract::PageMetadata {
+            author: None,
+            description: None,
+            site_name: None,
+            language: None,
+            published_time: None,
+            modified_time: None,
+            canonical_url: None,
+            favicon: None,
+            open_graph: std::collections::BTreeMap::new(),
+        },
+        text,
+        structured_data: Vec::new(),
+        html_fields: std::collections::BTreeMap::new(),
+    }
+}
+
+fn document_title(url: &str) -> String {
+    url::Url::parse(url)
+        .ok()
+        .and_then(|parsed| {
+            parsed
+                .path_segments()
+                .and_then(|mut segments| segments.next_back().map(str::to_owned))
+        })
+        .filter(|name| !name.is_empty())
+        .unwrap_or_else(|| url.to_owned())
 }
 
 #[cfg(test)]

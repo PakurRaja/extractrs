@@ -179,7 +179,24 @@ extractrs https://example.com --schema @schema.json
 
 # Adjust request timeout and User-Agent
 extractrs https://example.com --timeout 15 --user-agent "MyResearchBot/1.0"
+
+# OCR text from an image or scanned PDF
+extractrs https://example.com/scanned-page.png --ocr
+extractrs https://example.com/report.pdf --ocr
+
+# Disable automatic extraction of PDF/Word links found on webpages
+extractrs https://example.com/articles --no-linked-documents
 ```
+
+OCR uses Tesseract's `nep+eng` models for mixed Nepali and English and returns
+Unicode text. Install Tesseract with both language packs (on Debian/Ubuntu:
+`sudo apt install tesseract-ocr tesseract-ocr-nep tesseract-ocr-eng`). Scanned
+PDFs also require `pdftoppm`.
+
+PDF text extraction uses Poppler's `pdftotext` when available, avoiding parser
+crashes on some font encodings. To emit extracted content in bounded chunks,
+use `--chunk-size` (and optionally `--overlap`), for example:
+`extractrs https://example.com/report.pdf --ocr --chunk-size 5000 --overlap 200 --format json`.
 
 ### Output formats
 
@@ -209,6 +226,8 @@ requests still fail on the first error.
 `--schema` is deterministic best-effort extraction, not LLM-based semantic inference. It supports `string`, `number`, `integer`, `boolean`, `array`, and `object` fields. Missing or incompatible values are represented explicitly.
 
 Batch requests run concurrently (up to eight at a time), preserve input order, and show progress on stderr. Use `--quiet` to suppress progress output.
+HTML responses are limited to 10 MiB; document and image responses are limited
+to 100 MiB.
 
 ## Extractrs vs. hosted readers
 
