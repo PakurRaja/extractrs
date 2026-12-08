@@ -4,7 +4,7 @@ use serde::Serialize;
 use crate::{
     cli::Format,
     convert,
-    extract::{ExtractedPage, PageMetadata},
+    extract::{ContentItem, ExtractedPage, PageMetadata},
     rag::{self, Chunk},
     schema::{self, FieldSchema},
 };
@@ -12,6 +12,14 @@ use crate::{
 #[derive(Serialize)]
 struct MetadataOnly<'a> {
     title: &'a str,
+    url: &'a str,
+    metadata: &'a PageMetadata,
+}
+
+#[derive(Serialize)]
+struct StructuredPage<'a> {
+    title: &'a str,
+    content: &'a [ContentItem],
     url: &'a str,
     metadata: &'a PageMetadata,
 }
@@ -119,24 +127,25 @@ pub fn render(
 
     match format {
         Format::Json if pages.len() == 1 => {
-            let page = &pages[0];
+            let page = structured_page(&pages[0]);
             if pretty {
-                Ok(serde_json::to_string_pretty(page)?)
+                Ok(serde_json::to_string_pretty(&page)?)
             } else {
-                Ok(serde_json::to_string(page)?)
+                Ok(serde_json::to_string(&page)?)
             }
         }
         Format::Json => {
+            let pages = pages.iter().map(structured_page).collect::<Vec<_>>();
             if pretty {
-                Ok(serde_json::to_string_pretty(pages)?)
+                Ok(serde_json::to_string_pretty(&pages)?)
             } else {
-                Ok(serde_json::to_string(pages)?)
+                Ok(serde_json::to_string(&pages)?)
             }
         }
         Format::Jsonl => {
             let lines = pages
                 .iter()
-                .map(serde_json::to_string)
+                .map(|page| serde_json::to_string(&structured_page(page)))
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(lines.join("\n") + if lines.is_empty() { "" } else { "\n" })
         }
@@ -151,6 +160,15 @@ pub fn render(
             .collect::<Vec<_>>()
             .join("\n\n---\n\n")
             + "\n"),
+    }
+}
+
+fn structured_page(page: &ExtractedPage) -> StructuredPage<'_> {
+    StructuredPage {
+        title: &page.title,
+        content: &page.structured_content,
+        url: &page.url,
+        metadata: &page.metadata,
     }
 }
 
@@ -218,10 +236,16 @@ mod tests {
     }
 
     #[test]
-    fn regular_json_keeps_a_consistent_content_shape() {
+    fn regular_json_contains_structured_headings_and_links() {
         let page = extract(
             "https://example.com/page",
-            r#"<article><p>Readable content for output checks.</p></article>"#,
+            r#"
+                <article>
+                  <h1>Page heading</h1>
+                  <p>Readable <strong>content</strong> for output checks.</p>
+                  <ul><li><a href="/documents/notice.pdf">Notice title</a></li></ul>
+                </article>
+            "#,
             &ExtractOptions { selector: None },
         )
         .expect("page should extract");
@@ -231,10 +255,94 @@ mod tests {
         let value: serde_json::Value =
             serde_json::from_str(&json).expect("page output should be JSON");
 
-        assert!(value["content"].is_string());
+        assert!(value["content"].is_array());
+        assert_eq!(value["content"][0]["type"], "heading");
+        assert_eq!(value["content"][0]["title"], "Page heading");
+        assert_eq!(value["content"][1]["type"], "text");
+        assert_eq!(
+            value["content"][1]["text"],
+            "Readable content for output checks."
+        );
+        assert_eq!(value["content"][2]["type"], "link");
+        assert_eq!(value["content"][2]["title"], "Notice title");
+        assert_eq!(
+            value["content"][2]["link"],
+            "https://example.com/documents/notice.pdf"
+        );
         assert!(value["url"].is_string());
         assert!(value["metadata"]["open_graph"].is_object());
         assert!(value.get("text").is_none());
+    }
+
+    #[test]
+    fn json_tables_use_header_keys_and_keep_cell_links() {
+        let page = extract(
+            "https://example.com/report",
+            r#"
+                <main>
+                  <h1>Upload report</h1>
+                  <table>
+                    <thead><tr><th>Case</th><th>Document</th></tr></thead>
+                    <tbody>
+                      <tr>
+                        <td>077-WC-0048</td>
+                        <td>Uploaded <a href="/documents/case.docx">View Word</a></td>
+                      </tr>
+                    </tbody>
+                  </table>
+                </main>
+            "#,
+            &ExtractOptions {
+                selector: Some("main"),
+            },
+        )
+        .expect("report should extract");
+        let json = render(&[page], Format::Json, false, false, None, 0, None)
+            .expect("JSON should serialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&json).expect("report output should be JSON");
+        let table = &value["content"][1];
+
+        assert_eq!(table["type"], "table");
+        assert_eq!(table["headers"][0], "Case");
+        assert_eq!(table["rows"][0]["Case"], "077-WC-0048");
+        assert_eq!(table["rows"][0]["Document"]["text"], "Uploaded View Word");
+        assert_eq!(
+            table["rows"][0]["Document"]["links"][0]["link"],
+            "https://example.com/documents/case.docx"
+        );
+    }
+
+    #[test]
+    fn json_includes_data_tables_outside_the_main_content() {
+        let page = extract(
+            "https://example.com/report",
+            r#"
+                <article>
+                  <h1>Upload report</h1>
+                  <p>This report page includes enough descriptive text to identify the main
+                  content while keeping the data table outside the article container.</p>
+                </article>
+                <table>
+                  <thead><tr><th>Case</th></tr></thead>
+                  <tbody><tr><td>077-WC-0048</td></tr></tbody>
+                </table>
+            "#,
+            &ExtractOptions { selector: None },
+        )
+        .expect("report should extract");
+        let json = render(&[page], Format::Json, false, false, None, 0, None)
+            .expect("JSON should serialize");
+        let value: serde_json::Value =
+            serde_json::from_str(&json).expect("report output should be JSON");
+
+        assert!(
+            value["content"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|item| item["type"] == "table" && item["rows"][0]["Case"] == "077-WC-0048")
+        );
     }
 
     #[test]
@@ -268,7 +376,7 @@ mod tests {
                 extract(
                     "https://example.com/page",
                     &format!(
-                        "<html><head><title>{title}</title></head><body><article><p>This is readable content for the requested page.</p></article></body></html>"
+                        "<html><head><title>{title}</title></head><body><article><p>This is readable content for the requested page.</p><a href=\"/details\">Details</a></article></body></html>"
                     ),
                     &ExtractOptions { selector: None },
                 )
@@ -289,6 +397,10 @@ mod tests {
             serde_json::from_str::<serde_json::Value>(records[1]).unwrap()["title"],
             "Second page"
         );
+        let content = serde_json::from_str::<serde_json::Value>(records[0]).unwrap();
+        assert_eq!(content["content"][1]["type"], "link");
+        assert_eq!(content["content"][1]["title"], "Details");
+        assert_eq!(content["content"][1]["link"], "https://example.com/details");
     }
 
     #[test]

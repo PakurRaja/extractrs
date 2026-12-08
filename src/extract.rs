@@ -24,6 +24,8 @@ pub struct PageMetadata {
 pub struct ExtractedPage {
     pub title: String,
     pub content: String,
+    #[serde(skip)]
+    pub structured_content: Vec<ContentItem>,
     pub url: String,
     pub metadata: PageMetadata,
     #[serde(skip)]
@@ -32,6 +34,39 @@ pub struct ExtractedPage {
     pub structured_data: Vec<serde_json::Value>,
     #[serde(skip)]
     pub html_fields: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ContentItem {
+    Heading {
+        title: String,
+        level: u8,
+    },
+    Text {
+        text: String,
+    },
+    Link {
+        title: String,
+        link: String,
+    },
+    Table {
+        headers: Vec<String>,
+        rows: Vec<BTreeMap<String, TableCell>>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+pub enum TableCell {
+    Text(String),
+    Linked { text: String, links: Vec<TableLink> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TableLink {
+    pub title: String,
+    pub link: String,
 }
 
 pub struct ExtractOptions<'a> {
@@ -159,15 +194,264 @@ pub fn extract(
     };
 
     let content = convert::html_to_markdown(&content_html);
+    let mut structured_content = structured_content(&content_html, url);
+    if options.selector.is_none() {
+        append_document_tables(&document, url, &mut structured_content);
+    }
     Ok(ExtractedPage {
         title,
         content,
+        structured_content,
         url: url.to_owned(),
         metadata,
         text,
         structured_data: json_ld_values(&document),
         html_fields: html_fields(&document),
     })
+}
+
+fn structured_content(html: &str, base_url: &str) -> Vec<ContentItem> {
+    let fragment = Html::parse_fragment(html);
+    let mut items = Vec::new();
+    for child in fragment.root_element().children() {
+        match child.value() {
+            Node::Text(text) => push_text_item(&mut items, &text.text),
+            Node::Element(_) => {
+                if let Some(element) = ElementRef::wrap(child) {
+                    append_structured_element(element, base_url, &mut items);
+                }
+            }
+            _ => {}
+        }
+    }
+    items
+}
+
+fn append_document_tables(document: &Html, base_url: &str, items: &mut Vec<ContentItem>) {
+    let Ok(selector) = Selector::parse("table") else {
+        return;
+    };
+    for table in document.select(&selector) {
+        let item = table_content(table, base_url);
+        let ContentItem::Table { headers, rows } = &item else {
+            continue;
+        };
+        if !rows.is_empty()
+            && headers.iter().any(|header| !header.starts_with("column_"))
+            && !items.contains(&item)
+        {
+            items.push(item);
+        }
+    }
+}
+
+fn append_structured_element(
+    element: ElementRef<'_>,
+    base_url: &str,
+    items: &mut Vec<ContentItem>,
+) {
+    if is_boilerplate(element) {
+        return;
+    }
+    let name = element.value().name();
+    if let Some(level) = name
+        .strip_prefix('h')
+        .and_then(|value| value.parse::<u8>().ok())
+        .filter(|level| (1..=6).contains(level))
+    {
+        let title = normalize_text(&element.text().collect::<String>());
+        if !title.is_empty() {
+            items.push(ContentItem::Heading { title, level });
+        }
+        return;
+    }
+    if name == "table" {
+        items.push(table_content(element, base_url));
+        return;
+    }
+    if let Some(href) = element
+        .value()
+        .attr("href")
+        .map(str::trim)
+        .filter(|href| name == "a" && !href.is_empty())
+    {
+        let title = anchor_title(element);
+        items.push(ContentItem::Link {
+            title,
+            link: resolve_url(base_url, href).unwrap_or_else(|| href.to_owned()),
+        });
+        return;
+    }
+    for child in element.children() {
+        match child.value() {
+            Node::Text(text) => push_text_item(items, &text.text),
+            Node::Element(_) => {
+                if let Some(child) = ElementRef::wrap(child) {
+                    append_structured_element(child, base_url, items);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn table_content(table: ElementRef<'_>, base_url: &str) -> ContentItem {
+    let cell_selector = Selector::parse("th, td").expect("table cell selector is valid");
+    let link_selector = Selector::parse("a[href]").expect("table link selector is valid");
+    let mut headers = None;
+    let mut data_rows = Vec::new();
+
+    for (row, is_header_section) in table_rows(table) {
+        let cells = row.select(&cell_selector).collect::<Vec<_>>();
+        if cells.is_empty() {
+            continue;
+        }
+        let is_header_row = is_header_section
+            || (headers.is_none()
+                && cells
+                    .iter()
+                    .all(|cell| cell.value().name().eq_ignore_ascii_case("th")));
+        if is_header_row {
+            if headers.is_none() {
+                headers = Some(
+                    cells
+                        .iter()
+                        .map(|cell| normalize_text(&cell.text().collect::<String>()))
+                        .collect::<Vec<_>>(),
+                );
+            }
+            continue;
+        }
+
+        data_rows.push(
+            cells
+                .into_iter()
+                .map(|cell| table_cell(cell, base_url, &link_selector))
+                .collect::<Vec<_>>(),
+        );
+    }
+
+    let column_count = headers
+        .as_ref()
+        .map_or(0, Vec::len)
+        .max(data_rows.iter().map(Vec::len).max().unwrap_or_default());
+    let headers = unique_headers(headers.unwrap_or_default(), column_count);
+    let rows = data_rows
+        .into_iter()
+        .map(|cells| {
+            headers
+                .iter()
+                .enumerate()
+                .map(|(index, header)| {
+                    (
+                        header.clone(),
+                        cells
+                            .get(index)
+                            .cloned()
+                            .unwrap_or_else(|| TableCell::Text(String::new())),
+                    )
+                })
+                .collect()
+        })
+        .collect();
+    ContentItem::Table { headers, rows }
+}
+
+fn table_rows(table: ElementRef<'_>) -> Vec<(ElementRef<'_>, bool)> {
+    let mut rows = Vec::new();
+    for child in table.children() {
+        let Some(element) = ElementRef::wrap(child) else {
+            continue;
+        };
+        match element.value().name() {
+            "tr" => rows.push((element, false)),
+            "thead" | "tbody" | "tfoot" => {
+                let is_header_section = element.value().name() == "thead";
+                for row in element.children().filter_map(ElementRef::wrap) {
+                    if row.value().name() == "tr" {
+                        rows.push((row, is_header_section));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    rows
+}
+
+fn table_cell(cell: ElementRef<'_>, base_url: &str, link_selector: &Selector) -> TableCell {
+    let text = normalize_text(&cell.text().collect::<String>());
+    let links = cell
+        .select(link_selector)
+        .filter_map(|anchor| {
+            let href = anchor.value().attr("href")?.trim();
+            if href.is_empty() {
+                return None;
+            }
+            Some(TableLink {
+                title: anchor_title(anchor),
+                link: resolve_url(base_url, href).unwrap_or_else(|| href.to_owned()),
+            })
+        })
+        .collect::<Vec<_>>();
+    if links.is_empty() {
+        TableCell::Text(text)
+    } else {
+        TableCell::Linked { text, links }
+    }
+}
+
+fn unique_headers(headers: Vec<String>, column_count: usize) -> Vec<String> {
+    let mut used = BTreeMap::new();
+    (0..column_count)
+        .map(|index| {
+            let base = headers
+                .get(index)
+                .map(|header| header.trim())
+                .filter(|header| !header.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| format!("column_{}", index + 1));
+            let mut candidate = base.clone();
+            let mut suffix = 2;
+            while used.contains_key(&candidate) {
+                candidate = format!("{base}_{suffix}");
+                suffix += 1;
+            }
+            used.insert(candidate.clone(), ());
+            candidate
+        })
+        .collect()
+}
+
+fn anchor_title(anchor: ElementRef<'_>) -> String {
+    let title = normalize_text(&anchor.text().collect::<String>());
+    if !title.is_empty() {
+        return title;
+    }
+    anchor
+        .value()
+        .attr("title")
+        .or_else(|| {
+            Selector::parse("img")
+                .ok()
+                .and_then(|selector| anchor.select(&selector).next())
+                .and_then(|image| image.value().attr("alt"))
+        })
+        .map(normalize_text)
+        .unwrap_or_default()
+}
+
+fn push_text_item(items: &mut Vec<ContentItem>, text: &str) {
+    let text = normalize_text(text);
+    if text.is_empty() {
+        return;
+    }
+    if let Some(ContentItem::Text { text: previous }) = items.last_mut() {
+        previous.push(' ');
+        previous.push_str(&text);
+    } else {
+        items.push(ContentItem::Text { text });
+    }
 }
 
 const SEMANTIC_SELECTORS: &[&str] = &[

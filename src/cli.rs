@@ -39,6 +39,24 @@ pub struct Cli {
     #[arg(long, value_name = "FILE")]
     pub batch: Option<PathBuf>,
 
+    /// Fetch report URLs for each inclusive Bikram Sambat date in the range
+    #[arg(
+        long,
+        value_name = "YYYY/MM/DD",
+        requires = "to_date",
+        conflicts_with = "batch"
+    )]
+    pub from_date: Option<String>,
+
+    /// Last inclusive Bikram Sambat date to fetch
+    #[arg(
+        long,
+        value_name = "YYYY/MM/DD",
+        requires = "from_date",
+        conflicts_with = "batch"
+    )]
+    pub to_date: Option<String>,
+
     /// HTTP User-Agent header
     #[arg(long, value_name = "STRING")]
     pub user_agent: Option<String>,

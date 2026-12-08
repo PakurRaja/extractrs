@@ -593,6 +593,7 @@ dependencies = [
  "dom_smoothie",
  "encoding_rs",
  "indicatif",
+ "nepdate",
  "predicates",
  "quick_html2md",
  "reqwest",
@@ -1240,6 +1241,12 @@ dependencies = [
  "wasi",
  "windows-sys 0.61.2",
 ]
+
+[[package]]
+name = "nepdate"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "c61d589ba24197e62037ebd00e05d956d70077235a575c2347511be0a48677fa"
 
 [[package]]
 name = "new_debug_unreachable"

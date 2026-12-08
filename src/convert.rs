@@ -35,6 +35,7 @@ mod tests {
         let page = ExtractedPage {
             title: "Article title".to_owned(),
             content: "# Article title\n\nBody text".to_owned(),
+            structured_content: Vec::new(),
             url: "https://example.com".to_owned(),
             metadata: crate::extract::PageMetadata {
                 author: None,

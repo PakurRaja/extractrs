@@ -15,10 +15,14 @@ use cli::Cli;
 use extract::ExtractOptions;
 use fetch::Fetcher;
 use indicatif::{ProgressBar, ProgressStyle};
+use nepdate::{NepaliDate, NepaliDateRange};
 use tokio::{sync::Semaphore, task::JoinSet};
 use tracing::info;
+use url::Url;
 
 const DEFAULT_USER_AGENT: &str = concat!("extractrs/", env!("CARGO_PKG_VERSION"));
+const MAX_DATE_RANGE_DAYS: u32 = 367;
+const MAX_DATE_RANGE_CONCURRENCY: usize = 2;
 
 #[tokio::main]
 async fn main() {
@@ -32,10 +36,30 @@ async fn run() -> Result<()> {
     let cli = Cli::parse();
     configure_logging(cli.verbose, cli.quiet);
 
-    let mut urls = cli.urls.clone();
-    if let Some(batch_path) = &cli.batch {
-        urls.extend(read_urls(batch_path).await?);
-    }
+    let date_range_mode = cli.from_date.is_some() || cli.to_date.is_some();
+    let urls = if date_range_mode {
+        anyhow::ensure!(
+            cli.batch.is_none(),
+            "Bikram Sambat date ranges cannot be combined with --batch"
+        );
+        anyhow::ensure!(
+            cli.urls.len() == 1,
+            "provide exactly one report URL when using --from-date and --to-date"
+        );
+        date_range_urls(
+            &cli.urls[0],
+            cli.from_date
+                .as_deref()
+                .context("--from-date is required")?,
+            cli.to_date.as_deref().context("--to-date is required")?,
+        )?
+    } else {
+        let mut urls = cli.urls.clone();
+        if let Some(batch_path) = &cli.batch {
+            urls.extend(read_urls(batch_path).await?);
+        }
+        urls
+    };
     if urls.is_empty() {
         anyhow::bail!("provide at least one URL or a file with --batch");
     }
@@ -68,7 +92,11 @@ async fn run() -> Result<()> {
         cli.user_agent.as_deref().unwrap_or(DEFAULT_USER_AGENT),
         Duration::from_secs(cli.timeout),
     )?;
-    let concurrency = Arc::new(Semaphore::new(8));
+    let concurrency = Arc::new(Semaphore::new(if date_range_mode {
+        MAX_DATE_RANGE_CONCURRENCY
+    } else {
+        8
+    }));
     let progress = if batch_mode && !cli.quiet {
         let progress = ProgressBar::new(urls.len() as u64);
         progress.set_style(
@@ -105,20 +133,34 @@ async fn run() -> Result<()> {
     let mut pages: Vec<Option<extract::ExtractedPage>> =
         std::iter::repeat_with(|| None).take(urls.len()).collect();
     while let Some(result) = jobs.join_next().await {
-        let (index, page) = result.context("batch worker task failed")??;
-        if let Some(progress) = &progress {
-            progress.set_message(urls[index].clone());
-            progress.inc(1);
+        match result.context("batch worker task failed")? {
+            Ok((index, page)) => {
+                if let Some(progress) = &progress {
+                    progress.set_message(urls[index].clone());
+                    progress.inc(1);
+                }
+                pages[index] = Some(page);
+            }
+            Err(error) if date_range_mode => {
+                eprintln!("warning: skipping failed date-range request: {error:#}");
+                if let Some(progress) = &progress {
+                    progress.set_message("skipped failed request");
+                    progress.inc(1);
+                }
+            }
+            Err(error) => return Err(error),
         }
-        pages[index] = Some(page);
     }
     if let Some(progress) = progress {
         progress.finish_with_message("complete");
     }
-    let pages = pages
-        .into_iter()
-        .map(|page| page.context("batch worker did not produce a page"))
-        .collect::<Result<Vec<_>>>()?;
+    let pages = pages.into_iter().flatten().collect::<Vec<_>>();
+    if date_range_mode && pages.is_empty() {
+        anyhow::bail!(
+            "all {} date-range requests failed; no output was written",
+            urls.len()
+        );
+    }
 
     let rendered = output::render(
         &pages,
@@ -137,6 +179,47 @@ async fn run() -> Result<()> {
         print!("{rendered}");
     }
     Ok(())
+}
+
+fn date_range_urls(base_url: &str, from: &str, to: &str) -> Result<Vec<String>> {
+    let start = from.parse::<NepaliDate>().with_context(|| {
+        format!("invalid --from-date '{from}'; expected a valid BS date YYYY/MM/DD")
+    })?;
+    let end = to.parse::<NepaliDate>().with_context(|| {
+        format!("invalid --to-date '{to}'; expected a valid BS date YYYY/MM/DD")
+    })?;
+    let range =
+        NepaliDateRange::new(start, end).context("--from-date must be on or before --to-date")?;
+    anyhow::ensure!(
+        range.len() <= MAX_DATE_RANGE_DAYS,
+        "date range cannot exceed {MAX_DATE_RANGE_DAYS} days"
+    );
+
+    let mut base = Url::parse(base_url).context("invalid report URL")?;
+    let other_query_pairs = base
+        .query_pairs()
+        .filter(|(name, _)| name != "upload_date")
+        .map(|(name, value)| (name.into_owned(), value.into_owned()))
+        .collect::<Vec<_>>();
+    {
+        let mut query = base.query_pairs_mut();
+        query.clear();
+        query.extend_pairs(
+            other_query_pairs
+                .iter()
+                .map(|(name, value)| (name.as_str(), value.as_str())),
+        );
+    }
+
+    Ok(range
+        .days()
+        .map(|date| {
+            let mut url = base.clone();
+            url.query_pairs_mut()
+                .append_pair("upload_date", &date.to_string());
+            url.into()
+        })
+        .collect())
 }
 
 fn configure_logging(verbose: u8, quiet: bool) {
@@ -162,4 +245,46 @@ async fn read_urls(path: &PathBuf) -> Result<Vec<String>> {
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .map(str::to_owned)
         .collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn generates_inclusive_bs_dates_and_preserves_other_query_parameters() {
+        let urls = date_range_urls(
+            "https://example.com/report?upload_date=2083%2F08%2F22&submit=Search",
+            "2083/08/22",
+            "2083/08/24",
+        )
+        .expect("date range should be valid");
+
+        assert_eq!(urls.len(), 3);
+        let parsed = urls
+            .iter()
+            .map(|url| {
+                let url = Url::parse(url).expect("generated URL should be valid");
+                let query = url.query_pairs().collect::<Vec<_>>();
+                assert!(
+                    query
+                        .iter()
+                        .any(|(name, value)| { name == "submit" && value == "Search" })
+                );
+                query
+                    .into_iter()
+                    .find(|(name, _)| name == "upload_date")
+                    .expect("date parameter should exist")
+                    .1
+                    .to_string()
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(parsed, ["2083/08/22", "2083/08/23", "2083/08/24"]);
+    }
+
+    #[test]
+    fn rejects_invalid_and_oversized_bs_date_ranges() {
+        assert!(date_range_urls("https://example.com/report", "2083/13/01", "2083/13/02").is_err());
+        assert!(date_range_urls("https://example.com/report", "2083/01/01", "2084/12/30").is_err());
+    }
 }

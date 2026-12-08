@@ -66,7 +66,17 @@ Output shape (page metadata varies by source):
 ```json
 {
   "title": "Herman Melville - Moby-Dick",
-  "content": "# Herman Melville - Moby-Dick\n\nCall me Ishmael...",
+  "content": [
+    {
+      "type": "heading",
+      "title": "Herman Melville - Moby-Dick",
+      "level": 1
+    },
+    {
+      "type": "text",
+      "text": "Call me Ishmael..."
+    }
+  ],
   "url": "https://httpbin.org/html",
   "metadata": {
     "author": null,
@@ -113,9 +123,20 @@ cargo build --release
 ./target/release/extractrs --help
 ```
 
-To build a statically linked Linux binary, install the `x86_64-unknown-linux-musl` Rust target and a musl linker, then run:
+On Debian/Ubuntu, install the musl compiler and Rust target:
 
 ```bash
+sudo apt-get update
+sudo apt-get install musl-tools
+rustup target add x86_64-unknown-linux-musl
+```
+
+Then explicitly use `musl-gcc` for compiling native dependencies and linking. This avoids
+`cc-rs` looking for a `x86_64-linux-musl-gcc` executable:
+
+```bash
+CC_x86_64_unknown_linux_musl=musl-gcc \
+CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc \
 cargo build --release --target x86_64-unknown-linux-musl
 ```
 
@@ -145,6 +166,10 @@ extractrs https://example.com --metadata-only --pretty
 # Extract a batch from a URL-per-line file
 extractrs --batch urls.txt --format jsonl
 
+# Extract a report for each inclusive Bikram Sambat date (up to 367 days)
+extractrs 'https://supremecourt.gov.np/web/index.php/faisalaUploadReport?upload_date=2083%2F08%2F22&submit=Search' \
+  --from-date 2083/08/22 --to-date 2083/08/30 --format json --pretty
+
 # Create overlapping RAG chunks (character counts, not tokens)
 extractrs https://example.com --chunk-size 1200 --overlap 150
 
@@ -162,8 +187,24 @@ extractrs https://example.com --timeout 15 --user-agent "MyResearchBot/1.0"
 | ---------- | ---------------------------------------------------------------------------------------- |
 | `markdown` | Readable content that preserves useful headings, links, lists, and code. Default.        |
 | `text`     | Plain text with paragraph breaks.                                                        |
-| `json`     | A page object (or array for multiple URLs) containing title, content, URL, and metadata. |
-| `jsonl`    | One compact JSON object per line, useful for streaming and batch pipelines.              |
+| `json`     | A page object (or array for multiple URLs); `content` includes heading, text, link, and table objects. |
+| `jsonl`    | One compact structured page object per line, useful for streaming and batch pipelines.   |
+
+In regular JSON and JSONL output (without `--schema` or `--chunk-size`), a heading is
+represented as
+`{"type":"heading","title":"...","level":1}`, plain content as
+`{"type":"text","text":"..."}`, and a link as
+`{"type":"link","title":"...","link":"https://..."}`. Relative links are
+resolved against the page URL. Markdown output remains unchanged.
+
+HTML tables are represented as `{"type":"table","headers":[...],"rows":[...]}`.
+Each row is an object keyed by its column heading. A cell without links is a
+string; a cell containing links is an object with its text and a `links` array
+of title/URL objects. For date-based reports, `--from-date` and `--to-date`
+generate one request per inclusive Bikram Sambat date, replacing the URL's
+`upload_date` query parameter; ranges are limited to 367 days. Failed requests
+in a date range are skipped with a warning on stderr; regular URL and batch
+requests still fail on the first error.
 
 `--schema` is deterministic best-effort extraction, not LLM-based semantic inference. It supports `string`, `number`, `integer`, `boolean`, `array`, and `object` fields. Missing or incompatible values are represented explicitly.
 
